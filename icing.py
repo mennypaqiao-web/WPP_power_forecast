@@ -90,13 +90,21 @@ class IcingParams:
     sun_shed: float = 0.08
 
     # Влияние на мощность.
-    # ВЭУ останавливаются по датчику льда НЕ все сразу: доля остановленных
-    # растёт от 0 при ice_load = stop_start до 100 % при ice_load = stop_full.
-    # Работающие машины теряют часть мощности из-за искажённого профиля лопасти.
-    max_partial_loss: float = 0.3
-    stop_start: float = 0.3
-    stop_full: float = 0.8
+    # 1) Работающая ВЭУ со льдом ведёт себя так, будто ветер слабее на dv м/с:
+    #    кривая мощности сдвигается вправо. Сдвиг растёт с ледовой нагрузкой и
+    #    достигает ice_dv_max при ice_load >= severity_full. Так получается почти
+    #    полная потеря при слабом ветре и небольшая — при сильном.
+    #    Оценка по 14.12.2026: 0,5 МВт на 22 ВЭУ при 5,6 м/с и −18 °C -> dv ≈ 3 м/с.
+    ice_dv_max: float = 3.0
+    severity_full: float = 0.5
+    # 2) Датчик льда останавливает лишь часть машин (14.12 — 1 из 23):
+    #    доля растёт от 0 при stop_start до stop_max_share при stop_full.
+    stop_start: float = 0.6
+    stop_full: float = 1.0
+    stop_max_share: float = 0.10
     stop_on_ice: bool = True
+    # Упрощённый множитель мощности для расчётов без кривой (apply_icing)
+    max_partial_loss: float = 0.6
     # Единицы ветра во входных данных: "kmh" (по умолчанию в Open-Meteo) или "ms"
     wind_unit: str = "kmh"
 
@@ -209,13 +217,15 @@ def icing_model(df: pd.DataFrame, p: IcingParams = IcingParams()) -> pd.DataFram
       accretion     — нарастание за час (доля ледовой нагрузки)
       ice_load      — накопленная ледовая нагрузка 0..1
       icing_class   — 'нет' / 'слабое' / 'умеренное' / 'сильное'
-      stopped_share — доля ВЭУ, остановленных по льду (0..1)
+      ice_severity  — тяжесть льда для работающих ВЭУ (0..1)
+      ice_dv        — сдвиг кривой мощности, м/с (на сколько «слабее» ветер для ВЭУ со льдом)
+      stopped_share — доля ВЭУ, остановленных датчиком льда (0..1)
       power_factor  — множитель к мощности по кривой (0..1)
     """
     h = hub_conditions(df, p.wind_unit, p.hub_height)
     n = len(h)
     ice = float(np.clip(p.initial_ice, 0.0, 1.0))
-    out = {k: [] for k in ["stopped_share", "icing_event", "event_type", "accretion", "ice_load",
+    out = {k: [] for k in ["ice_severity", "ice_dv", "stopped_share", "icing_event", "event_type", "accretion", "ice_load",
                            "icing_class", "power_factor"]}
 
     for i in range(n):
@@ -261,19 +271,21 @@ def icing_model(df: pd.DataFrame, p: IcingParams = IcingParams()) -> pd.DataFram
         # Класс и коэффициент мощности
         if ice < 0.05:
             cls = "нет"
-        elif ice < p.stop_start:
+        elif ice < 0.25:
             cls = "слабое"
-        elif ice < p.stop_full:
+        elif ice < 0.6:
             cls = "умеренное"
         else:
             cls = "сильное"
 
+        sev = float(min(ice / p.severity_full, 1.0)) if ice >= 0.05 else 0.0
         share = 0.0
         if p.stop_on_ice:
-            share = float(np.clip((ice - p.stop_start) / (p.stop_full - p.stop_start), 0, 1))
-        partial = p.max_partial_loss * min(ice / p.stop_start, 1.0)
-        pf = (1.0 - share) * (1.0 - partial)
+            share = p.stop_max_share * float(np.clip((ice - p.stop_start) / (p.stop_full - p.stop_start), 0, 1))
+        pf = (1.0 - share) * (1.0 - p.max_partial_loss * sev)
 
+        out["ice_severity"].append(round(sev, 4))
+        out["ice_dv"].append(round(p.ice_dv_max * sev, 3))
         out["stopped_share"].append(round(share, 4))
         out["icing_event"].append(bool(etype))
         out["event_type"].append(etype)
@@ -409,9 +421,9 @@ EVENT_NAMES = {
 }
 
 LEVELS = {
-    1: ("ВНИМАНИЕ", "Условия обледенения, остановы маловероятны"),
-    2: ("ПРЕДУПРЕЖДЕНИЕ", "Ожидаются остановы части ВЭУ по датчику льда"),
-    3: ("ОПАСНО", "Ожидаются массовые остановы ВЭУ по льду"),
+    1: ("ВНИМАНИЕ", "Условия обледенения, небольшое снижение мощности"),
+    2: ("ПРЕДУПРЕЖДЕНИЕ", "ВЭУ со льдом заметно теряют мощность"),
+    3: ("ОПАСНО", "Сильное обледенение: при слабом и среднем ветре мощность близка к нулю"),
 }
 
 
@@ -460,10 +472,11 @@ def icing_alerts(icing: pd.DataFrame, power_df: pd.DataFrame | None = None,
         pk = seg.loc[peak_t]
         types = [t for t in seg["event_type"].unique() if t]
         max_share = float(seg["stopped_share"].max())
+        max_ice = float(seg["ice_load"].max())
 
-        if "freezing_rain" in types or max_share >= 0.5:
+        if "freezing_rain" in types or max_ice >= 0.6:
             level = 3
-        elif max_share > 0.0:
+        elif max_ice >= 0.25:
             level = 2
         else:
             level = 1
@@ -485,9 +498,17 @@ def icing_alerts(icing: pd.DataFrame, power_df: pd.DataFrame | None = None,
         tsh = float(seg["stopped_share"].sum() * n_turbines)
         max_wtg = int(round(max_share * n_turbines))
 
+        peak_loss_pct = np.nan
+        if power_df is not None:
+            pc = power_df.loc[seg.index, "power_clean_mw"]
+            pl = power_df.loc[seg.index, "icing_loss_mw"]
+            m = pc > 0.05 * pc.max() if pc.max() > 0 else pc > 0
+            if m.any():
+                peak_loss_pct = float((pl[m] / pc[m]).max() * 100)
         msg = (f"{name}: {start:%d.%m %H:%M} – {end:%d.%m %H:%M} "
                f"({len(seg)} ч). {descr}. Причина: {cause}. "
-               + (f"До {max_wtg} из {n_turbines} ВЭУ в останове, ≈{tsh:.0f} машино-ч. " if max_wtg else "")
+               + (f"Потери мощности до {peak_loss_pct:.0f} %. " if not np.isnan(peak_loss_pct) else "")
+               + (f"Датчик льда может остановить до {max_wtg} ВЭУ. " if max_wtg else "")
                + (f"Ожидаемые потери ≈{loss:.0f} МВт·ч. " if not np.isnan(loss) else "")
                + f"Достоверность: {conf}.")
 
@@ -498,6 +519,7 @@ def icing_alerts(icing: pd.DataFrame, power_df: pd.DataFrame | None = None,
             "cause": cause, "signature": signature,
             "peak_class": pk["icing_class"],
             "max_stopped_turbines": max_wtg,
+            "peak_loss_pct": round(peak_loss_pct, 0) if not np.isnan(peak_loss_pct) else np.nan,
             "turbine_stop_hours": round(tsh, 1),
             "loss_mwh": round(loss, 1) if not np.isnan(loss) else np.nan,
             "message": msg,
@@ -638,6 +660,7 @@ def check_weather(wx: pd.DataFrame) -> pd.DataFrame:
                      "Диапазон": rng, "Назначение": purpose.get(v, ""),
                      "Критична": "да" if v in critical else ""})
     return pd.DataFrame(rows)
+
 
 
 
