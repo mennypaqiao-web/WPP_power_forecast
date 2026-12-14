@@ -34,6 +34,7 @@ MODELS = {
     "DWD ICON": "icon_seamless",
     "NOAA GFS": "gfs_seamless",
 }
+HUB_HEIGHT = 105  # м, высота ступицы ВЭУ GW 171/6250H на ВЭС «Хромтау»
 LEVEL_BOX = {1: st.info, 2: st.warning, 3: st.error}
 T = "Время (UTC+5)"
 
@@ -135,8 +136,9 @@ st.sidebar.header("Настройки")
 lat = st.sidebar.number_input("Широта (LAT)", value=50.334336, format="%.6f")
 lon = st.sidebar.number_input("Долгота (LON)", value=58.612371, format="%.6f")
 n_gen = st.sidebar.number_input("Количество ВЭУ", value=24, min_value=1)
-hub_h = st.sidebar.number_input("Высота ступицы, м", value=120, min_value=40, max_value=200, step=5,
-                                help="Ветер пересчитывается на эту высоту из уровней 80/120/180 м")
+hub_h = HUB_HEIGHT
+st.sidebar.caption(f"Высота ступицы GW 171/6250H: {HUB_HEIGHT} м (ветер, температура и влажность "
+                   "пересчитываются на эту высоту)")
 model_name = st.sidebar.selectbox("Метеомодель", list(MODELS))
 use_density = st.sidebar.checkbox("Поправка на плотность воздуха", value=True,
                                   help="Кривая мощности задана для одной плотности. Зимой воздух плотнее — "
@@ -317,4 +319,5 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
         st.error(f"Ошибка: {e}")
 
 st.caption("Погодные данные: [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0).")
+
 
