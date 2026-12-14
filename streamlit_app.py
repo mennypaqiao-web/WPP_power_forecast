@@ -5,12 +5,22 @@ import numpy as np
 import requests
 from datetime import datetime, timedelta, timezone
 import altair as alt
+from icing import (
+    IcingParams,
+    apply_icing,
+    fetch_open_meteo,
+    icing_alerts,
+    icing_model,
+    render_icing_streamlit,
+    wind_at_hub,
+)
 
 st.set_page_config(page_title="Прогноз мощности ВЭС", page_icon="⚡")
 st.title("⚡ Прогноз мощности ветряной электростанции")
 st.write(
     """
-    Это приложение прогнозирует мощность ветровой электростанции на основе прогноза погоды OpenWeatherMap.
+    Это приложение прогнозирует мощность ветровой электростанции на основе прогноза погоды OpenWeatherMap
+    и учитывает потери обледенения по данным Open-Meteo.
     Введите API-ключ, загрузите таблицу мощности и получите прогноз общей генерации.
     """
 )
@@ -142,6 +152,10 @@ uploaded_file = st.sidebar.file_uploader("Загрузите Excel-файл с �
 def cached_get_weather(api_key, lat, lon):
     return get_weather(api_key, lat, lon)
 
+@st.cache_data(ttl=3600)
+def cached_fetch_open_meteo(lat, lon, days):
+    return fetch_open_meteo(lat=lat, lon=lon, days=days)
+
 if st.sidebar.button("Запустить прогноз"):
     if not api_key:
         st.error("Введите API-ключ!")
@@ -227,6 +241,44 @@ if st.sidebar.button("Запустить прогноз"):
                 y=alt.Y("Мощность (кВт):Q", title="Мощность (кВт)"),
             ).properties(height=300)
             st.altair_chart(curve_chart, use_container_width=True)
+
+            try:
+                weather = cached_fetch_open_meteo(lat, lon, 5)
+                icing = icing_model(
+                    weather,
+                    IcingParams(wind_unit="ms"),
+                )
+                hub_wind = wind_at_hub(weather, hub_height=80)
+                power_clean_mw = hub_wind.apply(
+                    lambda wind: calculate_power(wind, power_table_df)
+                ) * num_generators / 1000
+                power_clean_mw.name = "power_clean_mw"
+                power_df = pd.DataFrame(
+                    {"power_clean_mw": power_clean_mw},
+                    index=weather.index,
+                )
+                icing_power = apply_icing(power_df["power_clean_mw"], icing)
+                power_df = pd.concat(
+                    [power_df, icing_power.drop(columns=["power_clean_mw"])],
+                    axis=1,
+                )
+                alerts = icing_alerts(
+                    icing,
+                    power_df,
+                    now=pd.Timestamp.now(tz=weather.index.tz),
+                    n_turbines=num_generators,
+                )
+                render_icing_streamlit(
+                    icing,
+                    power_df,
+                    alerts,
+                    n_turbines=num_generators,
+                )
+            except Exception as icing_error:
+                st.warning(
+                    "Прогноз обледенения недоступен: "
+                    f"{icing_error}"
+                )
 
         except Exception as e:
             st.error(f"Ошибка: {str(e)}")
