@@ -55,7 +55,12 @@ FREEZING_PRECIP_CODES = {56, 57, 66, 67}  # переохлаждённая мо�
 @dataclass
 class IcingParams:
     # Окно температур, при котором возможно обледенение, °C
-    t_min: float = -15.0
+    # Ниже −10 °C водность облаков падает, нарастание ослабевает (см. cold_factor)
+    t_min: float = -20.0
+    # Лёд, уже имеющийся на лопастях к началу прогноза (0..1)
+    initial_ice: float = 0.0
+    # Сравнивать влажность с насыщением надо льдом (в мороз это ниже, чем над водой)
+    rh_over_ice: bool = True
     # Высота ступицы, м — для пересчёта T и влажности на высоту ротора
     hub_height: float = 120.0
     t_max: float = 0.5
@@ -77,7 +82,7 @@ class IcingParams:
     # Сход льда
     melt_base: float = 0.10       # при T > 0.5 °C, за час
     melt_per_degree: float = 0.05 # + за каждый градус выше нуля
-    sublimation: float = 0.05     # сухой мороз, RH < 90 %, за час (по журналу средний останов ≈ 7 ч)
+    sublimation: float = 0.05     # сухой воздух около −2 °C, за час; в сильный мороз медленнее
 
     # Влияние на мощность.
     # ВЭУ останавливаются по датчику льда НЕ все сразу: доля остановленных
@@ -156,6 +161,15 @@ def air_density(df: pd.DataFrame, hub_height: float) -> pd.Series:
     return (p - e) / (287.05 * T) + e / (461.5 * T)
 
 
+def rh_ice_factor(t_c: float) -> float:
+    """Отношение давления насыщения над водой к давлению над льдом (Магнус)."""
+    if t_c >= 0:
+        return 1.0
+    ew = 6.112 * np.exp(17.62 * t_c / (243.12 + t_c))
+    ei = 6.112 * np.exp(22.46 * t_c / (272.62 + t_c))
+    return float(ew / ei)
+
+
 def hub_conditions(df: pd.DataFrame, wind_unit: str = "kmh",
                    hub_height: float = 120.0) -> pd.DataFrame:
     """Оценка T, RH и ветра на высоте ступицы с запасными вариантами."""
@@ -194,14 +208,19 @@ def icing_model(df: pd.DataFrame, p: IcingParams = IcingParams()) -> pd.DataFram
     """
     h = hub_conditions(df, p.wind_unit, p.hub_height)
     n = len(h)
-    ice = 0.0
+    ice = float(np.clip(p.initial_ice, 0.0, 1.0))
     out = {k: [] for k in ["stopped_share", "icing_event", "event_type", "accretion", "ice_load",
                            "icing_class", "power_factor"]}
 
     for i in range(n):
         r = h.iloc[i]
-        t, rh, v = r.t_hub, r.rh_hub, max(r.v_hub if pd.notna(r.v_hub) else 0.0, 3.0)
+        t, rh_w, v = r.t_hub, r.rh_hub, max(r.v_hub if pd.notna(r.v_hub) else 0.0, 3.0)
         in_t_window = p.t_min <= t <= p.t_max
+        # влажность относительно льда: при −18 °C 76 % над водой ≈ 91 % надо льдом
+        rh = rh_w * rh_ice_factor(t) if (p.rh_over_ice and pd.notna(rh_w)) else rh_w
+        rh = min(rh, 100.0) if pd.notna(rh) else rh
+        # чем холоднее, тем меньше переохлаждённой воды в облаке
+        cold = float(np.clip((t + 25.0) / 15.0, 0.2, 1.0))
 
         etype, accr = "", 0.0
         if in_t_window:
@@ -210,13 +229,13 @@ def icing_model(df: pd.DataFrame, p: IcingParams = IcingParams()) -> pd.DataFram
                 accr = p.freezing_rain_rate * min(1.0, 0.5 + r.precip)
             elif r.wcode in RIME_FOG_CODES:
                 etype = "rime_fog"
-                accr = p.k_accr * p.lwc_cloud * v
+                accr = p.k_accr * p.lwc_cloud * v * cold
             elif rh >= p.rh_threshold and r.low_cloud >= p.low_cloud_threshold:
                 etype = "in_cloud"
-                accr = p.k_accr * p.lwc_cloud * v
+                accr = p.k_accr * p.lwc_cloud * v * cold
             elif r.wcode == 45 or (rh >= p.rh_threshold and r.visibility <= p.fog_visibility):
                 etype = "fog"
-                accr = p.k_accr * p.lwc_fog * v
+                accr = p.k_accr * p.lwc_fog * v * cold
 
         # Нарастание
         ice += accr
@@ -224,7 +243,8 @@ def icing_model(df: pd.DataFrame, p: IcingParams = IcingParams()) -> pd.DataFram
         if t > p.t_max:
             ice -= p.melt_base + p.melt_per_degree * (t - 0.5)
         elif not etype and pd.notna(rh) and rh < 90:
-            ice -= p.sublimation
+            # в сильный мороз лёд испаряется очень медленно: при −18 °C ≈ в 3 раза медленнее
+            ice -= p.sublimation * float(np.clip((t + 25.0) / 23.0, 0.1, 1.0))
         ice = float(np.clip(ice, 0.0, 1.0))
 
         # Класс и коэффициент мощности
@@ -606,3 +626,4 @@ def check_weather(wx: pd.DataFrame) -> pd.DataFrame:
                      "Диапазон": rng, "Назначение": purpose.get(v, ""),
                      "Критична": "да" if v in critical else ""})
     return pd.DataFrame(rows)
+
