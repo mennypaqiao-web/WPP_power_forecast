@@ -81,7 +81,8 @@ class IcingParams:
     freezing_rain_rate: float = 0.25
 
     # Сход льда
-    melt_base: float = 0.10       # при T > 0.5 °C, за час
+    melt_t: float = 0.5           # таяние — только выше этой температуры (не зависит от t_max)
+    melt_base: float = 0.10       # при T > melt_t, за час
     melt_per_degree: float = 0.05 # + за каждый градус выше нуля
     sublimation: float = 0.05     # сухой воздух около −2 °C, за час; в сильный мороз медленнее
     # Солнце: сход льда за час при 500 Вт/м2 и около −2 °C; в сильный мороз и
@@ -245,8 +246,8 @@ def icing_model(df: pd.DataFrame, p: IcingParams = IcingParams()) -> pd.DataFram
         # Нарастание
         ice += accr
         # Сход льда
-        if t > p.t_max:
-            ice -= p.melt_base + p.melt_per_degree * (t - 0.5)
+        if t > p.melt_t:
+            ice -= p.melt_base + p.melt_per_degree * (t - p.melt_t)
         else:
             if not etype and pd.notna(rh) and rh < 90:
                 # в сильный мороз лёд испаряется очень медленно: при −18 °C ≈ в 3 раза медленнее
@@ -637,5 +638,6 @@ def check_weather(wx: pd.DataFrame) -> pd.DataFrame:
                      "Диапазон": rng, "Назначение": purpose.get(v, ""),
                      "Критична": "да" if v in critical else ""})
     return pd.DataFrame(rows)
+
 
 
