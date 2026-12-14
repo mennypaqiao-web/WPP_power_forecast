@@ -37,6 +37,7 @@ ICING_HOURLY_VARS = [
     "precipitation",
     "weather_code",
     "wind_speed_120m",
+    "shortwave_radiation",     # солнце: сход льда днём даже в мороз
 ]
 
 # Что нужно для расчёта выработки (ветер на высотах + плотность воздуха)
@@ -83,6 +84,9 @@ class IcingParams:
     melt_base: float = 0.10       # при T > 0.5 °C, за час
     melt_per_degree: float = 0.05 # + за каждый градус выше нуля
     sublimation: float = 0.05     # сухой воздух около −2 °C, за час; в сильный мороз медленнее
+    # Солнце: сход льда за час при 500 Вт/м2 и около −2 °C; в сильный мороз и
+    # при слабом солнце — пропорционально меньше
+    sun_shed: float = 0.08
 
     # Влияние на мощность.
     # ВЭУ останавливаются по датчику льда НЕ все сразу: доля остановленных
@@ -192,6 +196,7 @@ def hub_conditions(df: pd.DataFrame, wind_unit: str = "kmh",
         "visibility": _col(df, "visibility", default=1e5).fillna(1e5),
         "precip": _col(df, "precipitation", default=0.0).fillna(0.0),
         "wcode": _col(df, "weather_code", default=0.0).fillna(0.0).astype(int),
+        "sw": _col(df, "shortwave_radiation", default=0.0).fillna(0.0),
     }, index=df.index)
 
 
@@ -242,9 +247,14 @@ def icing_model(df: pd.DataFrame, p: IcingParams = IcingParams()) -> pd.DataFram
         # Сход льда
         if t > p.t_max:
             ice -= p.melt_base + p.melt_per_degree * (t - 0.5)
-        elif not etype and pd.notna(rh) and rh < 90:
-            # в сильный мороз лёд испаряется очень медленно: при −18 °C ≈ в 3 раза медленнее
-            ice -= p.sublimation * float(np.clip((t + 25.0) / 23.0, 0.1, 1.0))
+        else:
+            if not etype and pd.notna(rh) and rh < 90:
+                # в сильный мороз лёд испаряется очень медленно: при −18 °C ≈ в 3 раза медленнее
+                ice -= p.sublimation * float(np.clip((t + 25.0) / 23.0, 0.1, 1.0))
+            if not etype and r.sw > 20:
+                # солнце нагревает лёд на лопастях: сход идёт и в мороз, но тем слабее,
+                # чем холоднее (при −18 °C — около 20 % от эффекта при −2 °C)
+                ice -= p.sun_shed * min(r.sw / 500.0, 1.5) * float(np.clip((t + 20.0) / 18.0, 0.2, 1.0))
         ice = float(np.clip(ice, 0.0, 1.0))
 
         # Класс и коэффициент мощности
@@ -610,6 +620,7 @@ def check_weather(wx: pd.DataFrame) -> pd.DataFrame:
         "visibility": "обледенение: туман",
         "precipitation": "обледенение: ледяной дождь",
         "weather_code": "обледенение: коды 45, 48, 56/57, 66/67",
+        "shortwave_radiation": "сход льда от солнца",
     }
     critical = {"wind_speed_120m", "temperature_2m", "surface_pressure",
                 "relative_humidity_950hPa", "cloud_cover_low", "weather_code"}
@@ -626,4 +637,5 @@ def check_weather(wx: pd.DataFrame) -> pd.DataFrame:
                      "Диапазон": rng, "Назначение": purpose.get(v, ""),
                      "Критична": "да" if v in critical else ""})
     return pd.DataFrame(rows)
+
 
