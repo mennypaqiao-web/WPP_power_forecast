@@ -25,16 +25,26 @@ import pandas as pd
 
 # Переменные Open-Meteo, которые нужно добавить в запрос hourly=...
 ICING_HOURLY_VARS = [
-    "temperature_2m",
-    "temperature_120m",          # температура на высоте ступицы (приблизительно)
-    "relative_humidity_2m",
-    "relative_humidity_950hPa",  # влажность ~на высоте ротора (для отметки ~400 м н.у.м.)
+    # температура: у земли и на высотах 80/120/180 м -> пересчёт на ступицу
+    "temperature_2m", "temperature_80m", "temperature_120m", "temperature_180m",
+    # влажность: у земли и на изобарах вокруг высоты ротора -> пересчёт на ступицу
+    "relative_humidity_2m", "relative_humidity_1000hPa", "relative_humidity_975hPa",
+    "relative_humidity_950hPa", "relative_humidity_925hPa",
     "dew_point_2m",
+    "surface_pressure",        # давление у земли: высота ротора в гПа и плотность воздуха
     "cloud_cover_low",
     "visibility",
     "precipitation",
     "weather_code",
     "wind_speed_120m",
+]
+
+# Что нужно для расчёта выработки (ветер на высотах + плотность воздуха)
+POWER_HOURLY_VARS = [
+    "wind_speed_10m", "wind_speed_80m", "wind_speed_120m", "wind_speed_180m",
+    "wind_direction_120m", "wind_gusts_10m",
+    "temperature_2m", "temperature_80m", "temperature_120m", "temperature_180m",
+    "surface_pressure", "relative_humidity_2m",
 ]
 
 # Коды погоды WMO, прямо указывающие на обледенение
@@ -46,6 +56,8 @@ FREEZING_PRECIP_CODES = {56, 57, 66, 67}  # переохлаждённая мо�
 class IcingParams:
     # Окно температур, при котором возможно обледенение, °C
     t_min: float = -15.0
+    # Высота ступицы, м — для пересчёта T и влажности на высоту ротора
+    hub_height: float = 120.0
     t_max: float = 0.5
     # Порог влажности на высоте ротора, %
     rh_threshold: float = 95.0
@@ -87,21 +99,76 @@ def _col(df: pd.DataFrame, *names, default=np.nan) -> pd.Series:
     return pd.Series(default, index=df.index, dtype=float)
 
 
-def hub_conditions(df: pd.DataFrame, wind_unit: str = "kmh") -> pd.DataFrame:
+def _interp_rows(df: pd.DataFrame, cols_x: list, x_target, log_x=False) -> pd.Series:
+    """Построчная интерполяция по доступным (не NaN) уровням."""
+    cols = [(x, c) for x, c in cols_x if c in df.columns]
+    if not cols:
+        return pd.Series(np.nan, index=df.index)
+    xs = np.array([x for x, _ in cols], dtype=float)
+    vals = df[[c for _, c in cols]].to_numpy(dtype=float)
+    tgt = np.broadcast_to(np.asarray(x_target, dtype=float), (len(df),))
+    if log_x:
+        xs, tgt = np.log(xs), np.log(tgt)
+    out = np.full(len(df), np.nan)
+    for i, row in enumerate(vals):
+        ok = np.isfinite(row)
+        if ok.sum() == 1:
+            out[i] = row[ok][0]
+        elif ok.sum() > 1:
+            order = np.argsort(xs[ok])
+            out[i] = np.interp(tgt[i], xs[ok][order], row[ok][order])
+    return pd.Series(out, index=df.index)
+
+
+def temp_at_hub(df: pd.DataFrame, hub_height: float) -> pd.Series:
+    """T на ступице: по уровням 2/80/120/180 м (учитывает зимние инверсии)."""
+    levels = [(2, "temperature_2m"), (80, "temperature_80m"),
+              (120, "temperature_120m"), (180, "temperature_180m")]
+    t = _interp_rows(df, levels, hub_height)
+    # запасной вариант — стандартный градиент −0,65 °C/100 м от 2 м
+    return t.fillna(_col(df, "temperature_2m") - 0.0065 * (hub_height - 2))
+
+
+def hub_pressure(df: pd.DataFrame, hub_height: float) -> pd.Series:
+    """Давление на высоте ступицы, гПа (барометрическая формула)."""
+    return _col(df, "surface_pressure") * np.exp(-hub_height / 8400.0)
+
+
+def rh_at_hub(df: pd.DataFrame, hub_height: float) -> pd.Series:
+    """Влажность на ступице: интерполяция между изобарами по давлению ступицы."""
+    levels = [(p, f"relative_humidity_{p}hPa") for p in (1000, 975, 950, 925)]
+    p_hub = hub_pressure(df, hub_height)
+    rh = _interp_rows(df, levels, p_hub.fillna(950.0), log_x=True)
+    return rh.fillna(_col(df, "relative_humidity_2m"))
+
+
+def air_density(df: pd.DataFrame, hub_height: float) -> pd.Series:
+    """
+    Плотность влажного воздуха на ступице, кг/м3:
+    rho = (p_d / (R_d*T)) + (e / (R_v*T)).
+    """
+    T = temp_at_hub(df, hub_height) + 273.15
+    p = hub_pressure(df, hub_height) * 100.0
+    rh = _col(df, "relative_humidity_2m").fillna(80.0).clip(0, 100)
+    tc = T - 273.15
+    es = 610.94 * np.exp(17.625 * tc / (tc + 243.04))  # давление насыщения, Па
+    e = rh / 100.0 * es
+    return (p - e) / (287.05 * T) + e / (461.5 * T)
+
+
+def hub_conditions(df: pd.DataFrame, wind_unit: str = "kmh",
+                   hub_height: float = 120.0) -> pd.DataFrame:
     """Оценка T, RH и ветра на высоте ступицы с запасными вариантами."""
-    t2 = _col(df, "temperature_2m")
-    t_hub = _col(df, "temperature_120m", "temperature_100m", "temperature_80m")
-    # если температуры на высоте нет — стандартный градиент −0,65 °C/100 м
-    t_hub = t_hub.fillna(t2 - 0.0065 * 120)
+    t_hub = temp_at_hub(df, hub_height)
+    rh_hub = rh_at_hub(df, hub_height)
 
-    rh_hub = _col(df, "relative_humidity_950hPa", "relative_humidity_975hPa")
-    rh_hub = rh_hub.fillna(_col(df, "relative_humidity_2m"))
-
-    v_hub = _col(df, "wind_speed_120m", "wind_speed_100m", "wind_speed_hub")
-    # Open-Meteo по умолчанию отдаёт ветер в км/ч; если в запросе
-    # wind_speed_unit=ms — передайте IcingParams(wind_unit="ms")
-    if wind_unit == "kmh":
-        v_hub = v_hub / 3.6
+    v_hub = _col(df, "wind_speed_hub")
+    if v_hub.isna().all():
+        v_hub = _col(df, "wind_speed_120m", "wind_speed_100m", "wind_speed_80m", "wind_speed_10m")
+        # Open-Meteo по умолчанию отдаёт ветер в км/ч; если в запросе
+        # wind_speed_unit=ms — передайте IcingParams(wind_unit="ms")
+        if wind_unit == "kmh":
+            v_hub = v_hub / 3.6
 
     return pd.DataFrame({
         "t_hub": t_hub,
@@ -125,7 +192,7 @@ def icing_model(df: pd.DataFrame, p: IcingParams = IcingParams()) -> pd.DataFram
       stopped_share — доля ВЭУ, остановленных по льду (0..1)
       power_factor  — множитель к мощности по кривой (0..1)
     """
-    h = hub_conditions(df, p.wind_unit)
+    h = hub_conditions(df, p.wind_unit, p.hub_height)
     n = len(h)
     ice = 0.0
     out = {k: [] for k in ["stopped_share", "icing_event", "event_type", "accretion", "ice_load",
@@ -147,7 +214,7 @@ def icing_model(df: pd.DataFrame, p: IcingParams = IcingParams()) -> pd.DataFram
             elif rh >= p.rh_threshold and r.low_cloud >= p.low_cloud_threshold:
                 etype = "in_cloud"
                 accr = p.k_accr * p.lwc_cloud * v
-            elif rh >= p.rh_threshold and r.visibility <= p.fog_visibility:
+            elif r.wcode == 45 or (rh >= p.rh_threshold and r.visibility <= p.fog_visibility):
                 etype = "fog"
                 accr = p.k_accr * p.lwc_fog * v
 
@@ -457,10 +524,7 @@ def fetch_open_meteo(lat: float = SITE_LAT, lon: float = SITE_LON,
     """
     import requests
 
-    hourly = sorted(set(ICING_HOURLY_VARS + [
-        "wind_speed_10m", "wind_speed_80m", "wind_speed_180m",
-        "wind_direction_120m", "wind_gusts_10m", "surface_pressure",
-    ]))
+    hourly = sorted(set(ICING_HOURLY_VARS + POWER_HOURLY_VARS))
     base = ("https://customer-api.open-meteo.com/v1/forecast" if api_key
             else "https://api.open-meteo.com/v1/forecast")
     params = {
@@ -469,12 +533,18 @@ def fetch_open_meteo(lat: float = SITE_LAT, lon: float = SITE_LON,
         "forecast_days": days,
         "wind_speed_unit": "ms",
         "timezone": SITE_TZ,
-        "models": model,
     }
+    if model and model != "best_match":
+        params["models"] = model
     if api_key:
         params["apikey"] = api_key
     r = requests.get(base, params=params, timeout=30)
-    r.raise_for_status()
+    if r.status_code != 200:
+        try:
+            reason = r.json().get("reason", r.text)
+        except Exception:
+            reason = r.text
+        raise RuntimeError(f"Open-Meteo вернул ошибку {r.status_code}: {reason}")
     h = r.json()["hourly"]
     df = pd.DataFrame(h)
     df["time"] = pd.to_datetime(df.pop("time"))
@@ -484,14 +554,55 @@ def fetch_open_meteo(lat: float = SITE_LAT, lon: float = SITE_LON,
 def wind_at_hub(wx: pd.DataFrame, hub_height: float) -> pd.Series:
     """
     Ветер на высоте ступицы: интерполяция по логарифму высоты между
-    уровнями Open-Meteo 10/80/120/180 м (м/с).
+    доступными уровнями Open-Meteo 10/80/120/180 м (м/с). Если у модели
+    нет какого-то уровня (null), берутся остальные.
     """
     levels = [(h, f"wind_speed_{h}m") for h in (10, 80, 120, 180)]
-    levels = [(h, c) for h, c in levels if c in wx.columns]
-    if not levels:
+    if not any(c in wx.columns for _, c in levels):
         raise ValueError("В прогнозе нет скорости ветра на высотах")
-    hs = np.log([h for h, _ in levels])
-    vals = wx[[c for _, c in levels]].to_numpy(dtype=float)
-    x = np.log(hub_height)
-    out = np.array([np.interp(x, hs, row) if np.isfinite(row).all() else np.nan for row in vals])
-    return pd.Series(out, index=wx.index, name="wind_hub")
+    return _interp_rows(wx, levels, hub_height, log_x=True).rename("wind_hub")
+
+
+def check_weather(wx: pd.DataFrame) -> pd.DataFrame:
+    """
+    Проверка полноты метеоданных: для каждой нужной переменной — получена ли,
+    доля пропусков, диапазон, для чего нужна.
+    """
+    purpose = {
+        "wind_speed_10m": "выработка (ветер, запасной уровень)",
+        "wind_speed_80m": "выработка (ветер на ступице)",
+        "wind_speed_120m": "выработка (ветер на ступице)",
+        "wind_speed_180m": "выработка (ветер на ступице)",
+        "wind_direction_120m": "справочно",
+        "wind_gusts_10m": "справочно",
+        "temperature_2m": "плотность воздуха, обледенение",
+        "temperature_80m": "T на ступице",
+        "temperature_120m": "T на ступице",
+        "temperature_180m": "T на ступице",
+        "surface_pressure": "плотность воздуха, высота ротора в гПа",
+        "relative_humidity_2m": "плотность воздуха, запасная влажность",
+        "relative_humidity_1000hPa": "влажность на ступице",
+        "relative_humidity_975hPa": "влажность на ступице",
+        "relative_humidity_950hPa": "влажность на ступице",
+        "relative_humidity_925hPa": "влажность на ступице",
+        "dew_point_2m": "справочно",
+        "cloud_cover_low": "обледенение: облако на роторе",
+        "visibility": "обледенение: туман",
+        "precipitation": "обледенение: ледяной дождь",
+        "weather_code": "обледенение: коды 45, 48, 56/57, 66/67",
+    }
+    critical = {"wind_speed_120m", "temperature_2m", "surface_pressure",
+                "relative_humidity_950hPa", "cloud_cover_low", "weather_code"}
+    rows = []
+    for v in sorted(set(ICING_HOURLY_VARS + POWER_HOURLY_VARS)):
+        if v in wx.columns:
+            s = pd.to_numeric(wx[v], errors="coerce")
+            miss = float(s.isna().mean() * 100)
+            rng = f"{s.min():.1f} … {s.max():.1f}" if s.notna().any() else "—"
+            status = "✅" if miss == 0 else ("⚠️" if miss < 100 else "❌ нет данных")
+        else:
+            miss, rng, status = 100.0, "—", "❌ не получена"
+        rows.append({"Переменная": v, "Статус": status, "Пропуски, %": round(miss, 1),
+                     "Диапазон": rng, "Назначение": purpose.get(v, ""),
+                     "Критична": "да" if v in critical else ""})
+    return pd.DataFrame(rows)
