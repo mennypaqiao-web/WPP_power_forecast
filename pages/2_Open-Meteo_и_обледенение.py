@@ -147,9 +147,19 @@ uploaded_file = st.sidebar.file_uploader("Excel-файл с кривой мощ�
 
 st.sidebar.header("Обледенение")
 use_icing = st.sidebar.checkbox("Учитывать обледенение", value=True)
+ICE_NOW = {"Нет": 0.0, "Слабый — ВЭУ работают, потери до ~15 %": 0.15,
+           "Умеренный — часть ВЭУ стоит, работающие теряют ~30 %": 0.5,
+           "Сильный — почти все ВЭУ стоят": 0.9}
+ice_now = st.sidebar.selectbox(
+    "Лёд на лопастях сейчас", list(ICE_NOW),
+    help="Модель не видит лёд, который уже нарос. Оцените по SCADA: остановы по датчику льда "
+         "и мощность работающих ВЭУ против кривой (например, 0,5 МВт при 5,6 м/с вместо 1,1 МВт — "
+         "это около 45 %, т. е. умеренный).")
 with st.sidebar.expander("Параметры модели обледенения"):
     st.caption("Стартовые значения. Уточняются калибровкой по журналу простоев.")
-    rh_thr = st.slider("Порог влажности на высоте ротора, %", 85, 100, 95)
+    rh_thr = st.slider("Порог влажности на высоте ротора, % (надо льдом)", 85, 100, 95,
+                       help="В мороз влажность пересчитывается относительно льда: "
+                            "76 % при −18 °C ≈ 91 % надо льдом")
     t_max = st.slider("Верхняя граница температуры, °C", -2.0, 2.0, 0.5, 0.5)
     max_loss = st.slider("Потери работающих ВЭУ при льде, %", 0, 60, 30) / 100
     stop_on_ice = st.checkbox("Остановы ВЭУ по датчику льда", value=True)
@@ -193,7 +203,7 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
 
         alerts = pd.DataFrame()
         if use_icing:
-            params = IcingParams(hub_height=hub_h, rh_threshold=rh_thr, t_max=t_max, max_partial_loss=max_loss,
+            params = IcingParams(hub_height=hub_h, initial_ice=ICE_NOW[ice_now], rh_threshold=rh_thr, t_max=t_max, max_partial_loss=max_loss,
                                  stop_on_ice=stop_on_ice, wind_unit="ms")
             ic = icing_model(wx, params)
             pw = apply_icing(pd.Series(p_one * n_gen / 1000, index=wx.index), ic)  # МВт
@@ -269,7 +279,8 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
 
             st.subheader("Влажность и низкая облачность на высоте ротора")
             st.caption(f"Лёд нарастает, когда влажность выше порога ({rh_thr} %), ротор в облаке или тумане "
-                       f"и температура на ступице от −15 до +{t_max:g} °C. "
+                       f"и температура на ступице от −20 до +{t_max:g} °C (ниже −10 °C нарастание слабее). "
+                       "Порог сравнивается с влажностью надо льдом — в мороз она выше показанной. "
                        "Красные точки — часы, когда условия обледенения выполнены.")
             hb = alt.Chart(df).encode(x=time_axis())
             cloud = hb.mark_area(color="#cbd5e0", opacity=0.5).encode(
@@ -306,3 +317,4 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
         st.error(f"Ошибка: {e}")
 
 st.caption("Погодные данные: [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0).")
+
