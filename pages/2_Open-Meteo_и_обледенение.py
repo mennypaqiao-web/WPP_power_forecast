@@ -104,7 +104,7 @@ def to_excel_bytes(df, alerts, use_icing):
     )
     if use_icing:
         agg["Выработка_с_учётом_льда_МВт_ч"] = ("Мощность_с_учётом_льда_кВт", lambda s: s.sum() / 1000)
-        agg["Машино_часы_остановов_по_льду"] = ("Доля_ВЭУ_в_останове", lambda s: s.sum() * n_gen)
+        agg["Машино_часы_остановов_по_льду"] = ("Доля_ВЭУ_в_останове", lambda s: s.sum() * n_avail)
     daily = exp.groupby(exp[T].dt.date).agg(**agg).reset_index().rename(columns={T: "Дата"})
 
     out = io.BytesIO()
@@ -136,6 +136,7 @@ st.sidebar.header("Настройки")
 lat = st.sidebar.number_input("Широта (LAT)", value=50.334336, format="%.6f")
 lon = st.sidebar.number_input("Долгота (LON)", value=58.612371, format="%.6f")
 n_gen = st.sidebar.number_input("Количество ВЭУ", value=24, min_value=1)
+n_avail = int(n_gen)
 hub_h = HUB_HEIGHT
 st.sidebar.caption(f"Высота ступицы GW 171/6250H: {HUB_HEIGHT} м (ветер, температура и влажность "
                    "пересчитываются на эту высоту)")
@@ -149,21 +150,26 @@ uploaded_file = st.sidebar.file_uploader("Excel-файл с кривой мощ�
 
 st.sidebar.header("Обледенение")
 use_icing = st.sidebar.checkbox("Учитывать обледенение", value=True)
-ICE_NOW = {"Нет": 0.0, "Слабый — ВЭУ работают, потери до ~15 %": 0.15,
-           "Умеренный — часть ВЭУ стоит, работающие теряют ~30 %": 0.5,
-           "Сильный — почти все ВЭУ стоят": 0.9}
+ICE_NOW = {"Нет": 0.0,
+           "Слабый — ВЭУ немного ниже кривой": 0.15,
+           "Умеренный — ВЭУ заметно ниже кривой": 0.35,
+           "Сильный — при слабом ветре почти ноль (как 14.12)": 0.8}
 ice_now = st.sidebar.selectbox(
     "Лёд на лопастях сейчас", list(ICE_NOW),
     help="Модель не видит лёд, который уже нарос. Оцените по SCADA: остановы по датчику льда "
-         "и мощность работающих ВЭУ против кривой (например, 0,5 МВт при 5,6 м/с вместо 1,1 МВт — "
-         "это около 45 %, т. е. умеренный).")
+         "и мощность работающих ВЭУ против кривой. Пример 14.12: 22 ВЭУ дают 0,5 МВт при 5,6 м/с "
+         "вместо ~25 МВт по кривой — это сильный.")
 with st.sidebar.expander("Параметры модели обледенения"):
     st.caption("Стартовые значения. Уточняются калибровкой по журналу простоев.")
     rh_thr = st.slider("Порог влажности на высоте ротора, % (надо льдом)", 85, 100, 95,
                        help="В мороз влажность пересчитывается относительно льда: "
                             "76 % при −18 °C ≈ 91 % надо льдом")
     t_max = st.slider("Верхняя граница температуры, °C", -2.0, 2.0, 0.5, 0.5)
-    max_loss = st.slider("Потери работающих ВЭУ при льде, %", 0, 60, 30) / 100
+    ice_dv = st.slider("Сдвиг кривой при сильном льде, м/с", 0.0, 6.0, 3.0, 0.5,
+                       help="ВЭУ со льдом работает так, будто ветер слабее на эту величину. "
+                            "Оценка по 14.12: 0,5 МВт на 22 ВЭУ при 5,6 м/с → около 3 м/с")
+    stop_share = st.slider("Доля ВЭУ, которую останавливает датчик льда, %", 0, 100, 10,
+                           help="При сильном льде. 14.12 — 1 из 23 работающих (≈4 %)") / 100
     stop_on_ice = st.checkbox("Остановы ВЭУ по датчику льда", value=True)
 
 if st.sidebar.button("Запустить прогноз", type="primary"):
@@ -200,21 +206,28 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
             "Влажность_ступица_%": rh_at_hub(wx, hub_h).round(0).to_numpy(),
             "Низкая_облачность_%": wx["cloud_cover_low"].round(0).to_numpy() if "cloud_cover_low" in wx else np.nan,
             "Мощность_кВт": p_one.round(1),
-            "Общая_мощность_кВт": (p_one * n_gen).round(1),
+            "Общая_мощность_кВт": (p_one * n_avail).round(1),
         })
 
         alerts = pd.DataFrame()
         if use_icing:
-            params = IcingParams(hub_height=hub_h, initial_ice=ICE_NOW[ice_now], rh_threshold=rh_thr, t_max=t_max, max_partial_loss=max_loss,
+            params = IcingParams(hub_height=hub_h, initial_ice=ICE_NOW[ice_now], rh_threshold=rh_thr, t_max=t_max, ice_dv_max=ice_dv, stop_max_share=stop_share,
                                  stop_on_ice=stop_on_ice, wind_unit="ms")
             ic = icing_model(wx, params)
-            pw = apply_icing(pd.Series(p_one * n_gen / 1000, index=wx.index), ic)  # МВт
-            alerts = icing_alerts(ic, pw, now=now, n_turbines=n_gen)
+            # ВЭУ со льдом: кривая сдвинута на ice_dv м/с (пуск/останов — по фактическому ветру)
+            v_iced = (v_curve - ic["ice_dv"]).clip(lower=0)
+            p_iced = calculate_power(v_iced, power_table_df, wind_actual=v_hub)
+            clean_mw = p_one * n_avail / 1000
+            iced_mw = p_iced * n_avail * (1 - ic["stopped_share"].to_numpy()) / 1000
+            pw = pd.DataFrame({"power_clean_mw": clean_mw, "power_icing_mw": iced_mw,
+                               "icing_loss_mw": clean_mw - iced_mw}, index=wx.index)
+            alerts = icing_alerts(ic, pw, now=now, n_turbines=n_avail)
             df["Условия_обледенения"] = ic["event_type"].map(
                 {"in_cloud": "облако", "fog": "туман", "rime_fog": "изморозь",
                  "freezing_rain": "ледяной дождь", "": ""}).fillna("").to_numpy()
             df["Ледовая_нагрузка"] = ic["ice_load"].round(3).to_numpy()
             df["Обледенение"] = ic["icing_class"].to_numpy()
+            df["Сдвиг_кривой_м_с"] = ic["ice_dv"].round(2).to_numpy()
             df["Доля_ВЭУ_в_останове"] = ic["stopped_share"].round(3).to_numpy()
             df["Мощность_с_учётом_льда_кВт"] = (pw["power_icing_mw"] * 1000).round(1).to_numpy()
 
@@ -245,10 +258,10 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
         c[0].metric("Выработка без учёта льда, МВт·ч", f"{e_clean:,.0f}".replace(",", " "))
         c[1].metric("Средний ветер на ступице, м/с", f"{df['Ветер_ступица_м_с'].mean():.1f}")
         if use_icing:
-            s = icing_summary(pw, ic, n_gen)
+            s = icing_summary(pw, ic, n_avail)
             c[2].metric("С учётом обледенения, МВт·ч", f"{s['energy_icing_mwh']:,.0f}".replace(",", " "),
                         f"−{s['loss_mwh']:,.0f}".replace(",", " ") if s["loss_mwh"] >= 0.5 else None)
-            c[3].metric("Машино-часы остановов по льду", f"{s['turbine_stop_hours']:.0f}")
+            c[3].metric("Потери от льда, %", f"{s['loss_mwh'] / max(s['energy_clean_mwh'], 1e-9) * 100:.0f}")
 
         # ---- Графики
         col1, col2 = st.columns(2)
@@ -319,5 +332,6 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
         st.error(f"Ошибка: {e}")
 
 st.caption("Погодные данные: [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0).")
+
 
 
