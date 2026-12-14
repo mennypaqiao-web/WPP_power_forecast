@@ -179,12 +179,14 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
         if v_curve.isna().any():
             v_curve = v_curve.fillna(v_hub)
         p_one = calculate_power(v_curve, power_table_df, wind_actual=v_hub)
-        from icing import temp_at_hub
+        from icing import rh_at_hub, temp_at_hub
         df = pd.DataFrame({
             T: wx.index,
             "Ветер_ступица_м_с": v_hub.round(2).to_numpy(),
             "Плотность_воздуха_кг_м3": rho.round(3).to_numpy(),
             "Температура_ступица_C": temp_at_hub(wx, hub_h).round(1).to_numpy(),
+            "Влажность_ступица_%": rh_at_hub(wx, hub_h).round(0).to_numpy(),
+            "Низкая_облачность_%": wx["cloud_cover_low"].round(0).to_numpy() if "cloud_cover_low" in wx else np.nan,
             "Мощность_кВт": p_one.round(1),
             "Общая_мощность_кВт": (p_one * n_gen).round(1),
         })
@@ -196,6 +198,9 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
             ic = icing_model(wx, params)
             pw = apply_icing(pd.Series(p_one * n_gen / 1000, index=wx.index), ic)  # МВт
             alerts = icing_alerts(ic, pw, now=now, n_turbines=n_gen)
+            df["Условия_обледенения"] = ic["event_type"].map(
+                {"in_cloud": "облако", "fog": "туман", "rime_fog": "изморозь",
+                 "freezing_rain": "ледяной дождь", "": ""}).fillna("").to_numpy()
             df["Ледовая_нагрузка"] = ic["ice_load"].round(3).to_numpy()
             df["Обледенение"] = ic["icing_class"].to_numpy()
             df["Доля_ВЭУ_в_останове"] = ic["stopped_share"].round(3).to_numpy()
@@ -261,6 +266,26 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
                 y=alt.Y("Температура_ступица_C:Q", title="Температура, °C"))
             st.altair_chart(alt.layer(ice, temp).resolve_scale(y="independent").properties(height=250),
                             width="stretch")
+
+            st.subheader("Влажность и низкая облачность на высоте ротора")
+            st.caption(f"Лёд нарастает, когда влажность выше порога ({rh_thr} %), ротор в облаке или тумане "
+                       f"и температура на ступице от −15 до +{t_max:g} °C. "
+                       "Красные точки — часы, когда условия обледенения выполнены.")
+            hb = alt.Chart(df).encode(x=time_axis())
+            cloud = hb.mark_area(color="#cbd5e0", opacity=0.5).encode(
+                y=alt.Y("Низкая_облачность_%:Q", title="%", scale=alt.Scale(domain=[0, 100])),
+                tooltip=[alt.Tooltip(f"{T}:T", format="%d.%m %H:%M"), "Низкая_облачность_%:Q"])
+            rh_line = hb.mark_line(color="#2c7a7b", strokeWidth=2).encode(
+                y=alt.Y("Влажность_ступица_%:Q"),
+                tooltip=[alt.Tooltip(f"{T}:T", format="%d.%m %H:%M"), "Влажность_ступица_%:Q",
+                         "Температура_ступица_C:Q", "Низкая_облачность_%:Q", "Условия_обледенения:N"])
+            ev_pts = hb.transform_filter(alt.datum["Условия_обледенения"] != "").mark_circle(
+                color="#c53030", size=45).encode(y="Влажность_ступица_%:Q")
+            thr = alt.Chart(pd.DataFrame({"y": [rh_thr]})).mark_rule(
+                color="#c53030", strokeDash=[6, 4]).encode(y="y:Q")
+            st.altair_chart(alt.layer(cloud, rh_line, ev_pts, thr).properties(height=250), width="stretch")
+            st.caption("Линия — влажность на ступице, серая заливка — низкая облачность, "
+                       "красный пунктир — порог влажности.")
 
         # ---- Таблица и выгрузка
         st.subheader("Почасовой прогноз")
