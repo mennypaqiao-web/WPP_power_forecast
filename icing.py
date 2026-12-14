@@ -63,7 +63,7 @@ class IcingParams:
     # Сравнивать влажность с насыщением надо льдом (в мороз это ниже, чем над водой)
     rh_over_ice: bool = True
     # Высота ступицы, м — для пересчёта T и влажности на высоту ротора
-    hub_height: float = 120.0
+    hub_height: float = 105.0   # GW 171/6250H, ВЭС «Хромтау»
     t_max: float = 0.5
     # Порог влажности на высоте ротора, %
     rh_threshold: float = 95.0
@@ -176,7 +176,7 @@ def rh_ice_factor(t_c: float) -> float:
 
 
 def hub_conditions(df: pd.DataFrame, wind_unit: str = "kmh",
-                   hub_height: float = 120.0) -> pd.DataFrame:
+                   hub_height: float = 105.0) -> pd.DataFrame:
     """Оценка T, RH и ветра на высоте ступицы с запасными вариантами."""
     t_hub = temp_at_hub(df, hub_height)
     rh_hub = rh_at_hub(df, hub_height)
@@ -638,6 +638,7 @@ def check_weather(wx: pd.DataFrame) -> pd.DataFrame:
                      "Диапазон": rng, "Назначение": purpose.get(v, ""),
                      "Критична": "да" if v in critical else ""})
     return pd.DataFrame(rows)
+
 
 
 
