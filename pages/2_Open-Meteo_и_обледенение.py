@@ -125,6 +125,12 @@ def to_excel_bytes(df, alerts, use_icing):
     return out.getvalue()
 
 
+def chart_title(text, sub=""):
+    """Название диаграммы внутри графика — сохраняется и при скачивании PNG/SVG."""
+    return alt.TitleParams(text=text, subtitle=sub, anchor="start", fontSize=16,
+                           subtitleFontSize=12, subtitleColor="gray", offset=10)
+
+
 def time_axis():
     return alt.X(f"{T}:T", title="Дата", axis=alt.Axis(format="%d.%m %H:%M", labelAngle=-45))
 
@@ -264,14 +270,15 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
             c[3].metric("Потери от льда, %", f"{s['loss_mwh'] / max(s['energy_clean_mwh'], 1e-9) * 100:.0f}")
 
         # ---- Графики
+        period = f"{df[T].iloc[0]:%d.%m.%Y %H:%M} – {df[T].iloc[-1]:%d.%m.%Y %H:%M}"
+        sub = f"ВЭС «Хромтау», {n_gen} ВЭУ · {period} · метеомодель: {model_name}"
         col1, col2 = st.columns(2)
         with col1:
-            st.subheader("Скорость ветра на ступице")
             st.altair_chart(alt.Chart(df).mark_line(color="#2b6cb0").encode(
-                x=time_axis(), y=alt.Y("Ветер_ступица_м_с:Q", title="м/с")).properties(height=300),
+                x=time_axis(), y=alt.Y("Ветер_ступица_м_с:Q", title="м/с")).properties(
+                height=300, title=chart_title(f"Скорость ветра на высоте ступицы {hub_h} м", sub)),
                 width="stretch")
         with col2:
-            st.subheader("Мощность ВЭС")
             cols = ["Общая_мощность_кВт"] + (["Мощность_с_учётом_льда_кВт"] if use_icing else [])
             long = df.melt(id_vars=[T], value_vars=cols, var_name="Ряд", value_name="кВт")
             long["Ряд"] = long["Ряд"].map({"Общая_мощность_кВт": "Без учёта льда",
@@ -279,20 +286,21 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
             st.altair_chart(alt.Chart(long).mark_line().encode(
                 x=time_axis(), y=alt.Y("кВт:Q", title="кВт"),
                 color=alt.Color("Ряд:N", legend=alt.Legend(orient="bottom", title=None),
-                                scale=alt.Scale(range=["#2f855a", "#c53030"]))).properties(height=300),
+                                scale=alt.Scale(range=["#2f855a", "#c53030"]))).properties(
+                height=300, title=chart_title("Прогноз мощности ВЭС, кВт", sub)),
                 width="stretch")
 
         if use_icing:
-            st.subheader("Ледовая нагрузка и температура на ступице")
             base = alt.Chart(df).encode(x=time_axis())
             ice = base.mark_area(color="#90cdf4", opacity=0.7).encode(
                 y=alt.Y("Ледовая_нагрузка:Q", title="Ледовая нагрузка (0–1)", scale=alt.Scale(domain=[0, 1])))
             temp = base.mark_line(color="#4a5568", strokeDash=[4, 3]).encode(
                 y=alt.Y("Температура_ступица_C:Q", title="Температура, °C"))
-            st.altair_chart(alt.layer(ice, temp).resolve_scale(y="independent").properties(height=250),
+            st.altair_chart(alt.layer(ice, temp).resolve_scale(y="independent").properties(
+                height=250, title=chart_title("Ледовая нагрузка (заливка, 0–1) и температура на ступице (пунктир, °C)",
+                                              sub)),
                             width="stretch")
 
-            st.subheader("Влажность и низкая облачность на высоте ротора")
             st.caption(f"Лёд нарастает, когда влажность выше порога ({rh_thr} %), ротор в облаке или тумане "
                        f"и температура на ступице от −20 до +{t_max:g} °C (ниже −10 °C нарастание слабее). "
                        "Порог сравнивается с влажностью надо льдом — в мороз она выше показанной. "
@@ -309,7 +317,9 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
                 color="#c53030", size=45).encode(y="Влажность_ступица_%:Q")
             thr = alt.Chart(pd.DataFrame({"y": [rh_thr]})).mark_rule(
                 color="#c53030", strokeDash=[6, 4]).encode(y="y:Q")
-            st.altair_chart(alt.layer(cloud, rh_line, ev_pts, thr).properties(height=250), width="stretch")
+            st.altair_chart(alt.layer(cloud, rh_line, ev_pts, thr).properties(
+                height=250, title=chart_title("Влажность и низкая облачность на высоте ротора", sub)),
+                width="stretch")
             st.caption("Линия — влажность на ступице, серая заливка — низкая облачность, "
                        "красный пунктир — порог влажности.")
 
@@ -325,13 +335,16 @@ if st.sidebar.button("Запустить прогноз", type="primary"):
 
         with st.expander("Кривая мощности ВЭУ"):
             st.altair_chart(alt.Chart(power_table_df).mark_line(point=True).encode(
-                x=alt.X("Скорость ветра (м/с):Q"), y=alt.Y("Мощность (кВт):Q")).properties(height=300),
+                x=alt.X("Скорость ветра (м/с):Q"), y=alt.Y("Мощность (кВт):Q")).properties(
+                height=300, title=chart_title("Кривая мощности ВЭУ GW 171/6250H",
+                                              f"Плотность воздуха {rho_ref:.3f} кг/м³")),
                 width="stretch")
 
     except Exception as e:
         st.error(f"Ошибка: {e}")
 
 st.caption("Погодные данные: [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0).")
+
 
 
 
